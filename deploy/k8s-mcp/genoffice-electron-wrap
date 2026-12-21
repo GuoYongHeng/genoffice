@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec /opt/GenOffice/genoffice \
+  --no-sandbox \
+  --disable-gpu \
+  --disable-dev-shm-usage \
+  "$@"

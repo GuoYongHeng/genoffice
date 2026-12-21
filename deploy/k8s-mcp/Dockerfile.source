@@ -1,0 +1,150 @@
+# 从当前仓库源码多阶段构建全功能 MCP 服务镜像（支持 linux/amd64 与 linux/arm64）
+# 默认启用国内镜像源（清华 APT & Rust / npmmirror npm & Electron）
+# 推荐使用配套脚本一键构建：
+#   ./deploy/k8s-mcp/build.sh --arch native
+#   ./deploy/k8s-mcp/build.sh --arch amd64 --from-source
+
+ARG NODE_IMAGE=node:22-bookworm-slim
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+
+FROM ${NODE_IMAGE} AS builder
+
+ARG TARGETARCH
+ARG USE_CN_MIRROR=1
+
+# 1. 切换 Debian 清华源（bookworm 使用 DEB822 格式 debian.sources）并安装编译依赖
+RUN set -eu; \
+  if [ "${USE_CN_MIRROR}" = "1" ]; then \
+    sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' \
+      /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' \
+      /etc/apt/sources.list 2>/dev/null || true; \
+  fi; \
+  apt-get update; \
+  apt-get install -y --no-install-recommends \
+    build-essential \
+    pkg-config \
+    python3 \
+    ca-certificates \
+    curl \
+    git \
+    fakeroot \
+    dpkg \
+    libarchive-tools; \
+  rm -rf /var/lib/apt/lists/*
+
+# 2. 安装 Rust 工具链（国内源：清华 rustup + 中科大 USTC crates.io 全量镜像）
+RUN set -eu; \
+  case "${TARGETARCH}" in \
+    arm64) RUST_TARGET="aarch64-unknown-linux-gnu" ;; \
+    amd64) RUST_TARGET="x86_64-unknown-linux-gnu" ;; \
+    *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+  esac; \
+  if [ "${USE_CN_MIRROR}" = "1" ]; then \
+    export RUSTUP_DIST_SERVER="https://mirrors.tuna.tsinghua.edu.cn/rustup"; \
+    export RUSTUP_UPDATE_ROOT="https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup"; \
+    curl -fsSL -o /tmp/rustup-init \
+      "https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup/dist/${RUST_TARGET}/rustup-init"; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --profile minimal; \
+    rm -f /tmp/rustup-init; \
+    mkdir -p /root/.cargo; \
+    printf '%s\n' \
+      '[source.crates-io]' \
+      'replace-with = "ustc"' \
+      '[source.ustc]' \
+      'registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"' \
+      '[net]' \
+      'git-fetch-with-cli = true' \
+      > /root/.cargo/config.toml; \
+  else \
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal; \
+  fi
+
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+WORKDIR /src
+
+# 2. 复制整个仓库并安装依赖（通过 Dockerfile.source.dockerignore 排除 node_modules/.git/target）
+COPY . .
+
+RUN --mount=type=cache,target=/root/.npm \
+    --mount=type=cache,target=/root/.cache/electron \
+    --mount=type=cache,target=/root/.cache/electron-builder \
+    set -eu; \
+    if [ "${USE_CN_MIRROR}" = "1" ]; then \
+      export npm_config_registry="https://registry.npmmirror.com"; \
+      export ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"; \
+      export ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-builder-binaries/"; \
+    fi; \
+    npm ci
+
+# 3. 编译全部模块（含 Rust xlsx-sidecar）并仅打包 .deb（跳过 AppImage/rpm）
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    --mount=type=cache,target=/root/.cache/electron \
+    --mount=type=cache,target=/root/.cache/electron-builder \
+    set -eu; \
+    if [ "${USE_CN_MIRROR}" = "1" ]; then \
+      export ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"; \
+      export ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-builder-binaries/"; \
+    fi; \
+    if [ "${TARGETARCH}" = "arm64" ]; then \
+      export GENOFFICE_LINUX_ARM64=1; \
+    fi; \
+    cargo fetch --manifest-path apps/sheets/native/xlsx-engine/Cargo.toml; \
+    npm run notices; \
+    npm run build:all; \
+    npx --workspace @genoffice/shell electron-builder --linux deb; \
+    DEB_FILE="$(ls apps/shell/release/genoffice_*_"${TARGETARCH}".deb | head -n 1)"; \
+    cp "${DEB_FILE}" /tmp/genoffice.deb
+
+# ==============================================================================
+# 运行时镜像：与官方 Release deb 方案保持完全一致
+# ==============================================================================
+FROM ${DEBIAN_IMAGE}
+
+ARG USE_CN_MIRROR=1
+
+# 1. 切换 Debian 国内源，安装阶段 1 编译出的 .deb 及运行依赖（Xvfb / 字体 / Chromium 缺失库）
+COPY --from=builder /tmp/genoffice.deb /tmp/genoffice.deb
+RUN set -eu; \
+  if [ "${USE_CN_MIRROR}" = "1" ]; then \
+    sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' \
+      /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' \
+      /etc/apt/sources.list 2>/dev/null || true; \
+  fi; \
+  apt-get update; \
+  apt-get install -y --no-install-recommends \
+    /tmp/genoffice.deb \
+    xvfb \
+    fonts-noto-cjk \
+    fonts-noto-core \
+    fonts-noto-color-emoji \
+    libgbm1 \
+    libasound2 \
+    libxkbcommon0; \
+  rm -f /tmp/genoffice.deb; \
+  rm -rf /var/lib/apt/lists/*
+
+# 2. 禁用应用内自动更新
+RUN rm -f /opt/GenOffice/resources/app-update.yml
+
+# 3. 非 root 用户运行
+RUN useradd -u 1000 -m genoffice
+
+COPY --chmod=755 deploy/k8s-mcp/genoffice-electron-wrap /usr/local/bin/genoffice-electron-wrap
+COPY --chmod=755 deploy/k8s-mcp/mcp-entrypoint.sh /usr/local/bin/mcp-entrypoint.sh
+
+USER genoffice
+
+ENV GENOFFICE_APP_BIN=/usr/local/bin/genoffice-electron-wrap \
+    GENOFFICE_MCP_PORT=3000 \
+    GENOFFICE_MCP_HOST=0.0.0.0 \
+    GENOFFICE_TRUST_PROXY_HEADERS=1 \
+    GENOFFICE_AUDIT_LOG=off
+
+EXPOSE 3000
+
+ENTRYPOINT ["/usr/local/bin/mcp-entrypoint.sh"]

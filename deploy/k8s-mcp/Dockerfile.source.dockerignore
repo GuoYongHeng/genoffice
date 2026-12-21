@@ -1,0 +1,14 @@
+.git
+.github
+node_modules
+**/node_modules
+apps/shell/release
+apps/sheets/native/xlsx-engine/target
+apps/sheets/native/win-clipboard-helper/target
+**/out
+packages/cli/dist
+.DS_Store
+*.log
+e2e
+test-results
+playwright-report
