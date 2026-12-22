@@ -1,0 +1,13 @@
+services:
+  genoffice-mcp:
+    image: ${GENOFFICE_IMAGE:-genoffice-mcp:local-arm64}
+    container_name: genoffice-mcp
+    ports:
+      - "${GENOFFICE_MCP_PORT:-3000}:3000"
+    environment:
+      # 请求头需带: Authorization: Bearer <GENOFFICE_MCP_TOKEN>
+      GENOFFICE_MCP_TOKEN: ${GENOFFICE_MCP_TOKEN:-dev-secret}
+      GENOFFICE_TRUST_PROXY_HEADERS: "1"
+      GENOFFICE_AUDIT_LOG: "off"
+    shm_size: "1gb"
+    restart: unless-stopped
